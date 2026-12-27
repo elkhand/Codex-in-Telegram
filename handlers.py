@@ -16,6 +16,10 @@ from telegram.error import BadRequest, TelegramError
 from telegram.ext import ContextTypes
 
 from codex_common import CodexBackend, CodexResult
+from factory_store import FactoryStore
+from session_discovery import DiscoveredSession, discover_sessions
+import json as _json
+import urllib.request as _urlreq
 from session_store import SessionStore
 from settings import Settings, is_authorized
 from text_utils import (
@@ -310,6 +314,74 @@ async def resume_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     store.set_thread_id(chat.id, update_user_id(update), thread_id)
     await send_text(update, f"Switched current Codex session to:\n{thread_id}")
 
+
+
+async def sessions_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    settings: Settings = context.application.bot_data["settings"]
+    store: SessionStore = context.application.bot_data["session_store"]
+    chat = update.effective_chat
+    logging.info("Received /sessions from user_id=%s chat_id=%s", update_user_id(update) or "unknown", update_chat_id(update) or "unknown")
+    if not authorized(settings, update):
+        await send_text(update, "You are not authorized to use this bot.")
+        return
+    if chat is None:
+        await send_text(update, "No chat is available for this update.")
+        return
+    query = " ".join(context.args).strip().lower()
+    sessions = discover_sessions(settings.codex_home, limit=25)
+    if query:
+        sessions = [s for s in sessions if query in (s.name or "").lower() or query in s.thread_id.lower()]
+    if not sessions:
+        await send_text(update, "No Codex sessions found on this laptop." + (f" (filter: {query})" if query else ""))
+        return
+    current_thread_id = store.get_thread_id(chat.id)
+    lines = ["Recent Codex sessions on this laptop (newest first):"]
+    for index, session in enumerate(sessions, start=1):
+        marker = "  <-- current" if session.thread_id == current_thread_id else ""
+        label = session.name or "(unnamed)"
+        lines.append(
+            f"{index}. [{session.status}] {label}{marker}\n"
+            f"   {session.thread_id}\n"
+            f"   cwd: {session.cwd or 'unknown'}  updated: {format_timestamp(session.updated_at)}"
+        )
+    lines.append("\nUse /use <number> or /use <session_id> to switch to one.")
+    await send_text(update, "\n".join(lines))
+
+
+async def use_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    settings: Settings = context.application.bot_data["settings"]
+    store: SessionStore = context.application.bot_data["session_store"]
+    chat = update.effective_chat
+    arg = context.args[0].strip() if context.args else ""
+    logging.info("Received /use from user_id=%s chat_id=%s arg_len=%s", update_user_id(update) or "unknown", update_chat_id(update) or "unknown", len(arg))
+    if not authorized(settings, update):
+        await send_text(update, "You are not authorized to use this bot.")
+        return
+    if chat is None:
+        await send_text(update, "No chat is available for this update.")
+        return
+    if not arg:
+        await send_text(update, "Usage: /use <number from /sessions> or /use <session_id>")
+        return
+    sessions = discover_sessions(settings.codex_home, limit=25)
+    chosen: DiscoveredSession | None = None
+    if arg.isdigit() and 1 <= int(arg) <= len(sessions):
+        chosen = sessions[int(arg) - 1]
+    else:
+        chosen = next((s for s in sessions if s.thread_id == arg), None)
+    if chosen is None:
+        await send_text(update, f"No session matches {arg!r}. Run /sessions first.")
+        return
+    if chosen.status == "working":
+        await send_text(
+            update,
+            f"Refusing to switch to {chosen.thread_id} ({chosen.name or 'unnamed'}): "
+            "it already has an active writer (likely open in a terminal). "
+            "Use /new for a fresh session, or pick an idle session from /sessions.",
+        )
+        return
+    store.set_thread_id(chat.id, update_user_id(update), chosen.thread_id)
+    await send_text(update, f"Switched current Codex session to:\n{chosen.thread_id}\n({chosen.name or 'unnamed'})")
 
 async def grant_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     settings: Settings = context.application.bot_data["settings"]
@@ -623,11 +695,14 @@ async def handle_codex_prompt(
 
     message = update.effective_message
     chat = update.effective_chat
+    factory = context.application.bot_data.get('factory_store')
+    thread_id = store.get_thread_id(chat.id) if chat else None
+    if factory is not None and chat is not None:
+        factory.record_task(chat.id, prompt, thread_id, 'running')
     chat_request_id = (
         register_chat_request(context, chat.id) if chat is not None else None
     )
     status_message = None
-    thread_id = store.get_thread_id(chat.id) if chat else None
     stopped_after_run = False
     try:
         if message is not None:
@@ -684,6 +759,12 @@ async def handle_codex_prompt(
                         format_codex_status("Starting Codex..."),
                         True,
                     )
+                    run_workdir = None
+                    if factory is not None and chat is not None and not thread_id:
+                        project_name = factory.get_chat_project(chat.id)
+                        project = factory.get_project(project_name) if project_name else None
+                        if project and Path(project[2]).is_dir():
+                            run_workdir = Path(project[2])
                     result = await backend.run(
                         settings,
                         prompt,
@@ -691,6 +772,7 @@ async def handle_codex_prompt(
                         thread_id=thread_id,
                         image_paths=image_paths,
                         status_callback=publish_status,
+                        workdir=run_workdir,
                     )
         finally:
             if typing_task is not None:
@@ -719,6 +801,8 @@ async def handle_codex_prompt(
     if result.returncode == 0 and chat is not None and result.thread_id:
         store.set_thread_id(chat.id, update_user_id(update), result.thread_id)
 
+    if factory is not None and chat is not None:
+        factory.record_task(chat.id, prompt, result.thread_id or thread_id, "done" if result.returncode == 0 else "failed", result.returncode)
     logging.info(
         "Codex completed for user_id=%s chat_id=%s returncode=%s thread_id=%s images=%s",
         update_user_id(update) or "unknown",
@@ -728,6 +812,333 @@ async def handle_codex_prompt(
         len(image_paths),
     )
     await send_text(update, format_response(result.returncode, result.answer, result.stderr))
+
+
+
+async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    settings: Settings = context.application.bot_data["settings"]
+    store: SessionStore = context.application.bot_data["session_store"]
+    chat = update.effective_chat
+    if not authorized(settings, update):
+        await send_text(update, "You are not authorized to use this bot.")
+        return
+    def _fetch():
+        with _urlreq.urlopen(settings.splash_status_url, timeout=5) as resp:
+            return _json.load(resp)
+    try:
+        data = await asyncio.to_thread(_fetch)
+    except Exception as exc:
+        await send_text(update, f"Splash status unavailable: {exc}")
+        return
+    admission = data.get("admission", {})
+    text = (
+        f"Splash: {'ready' if data.get('ready') else 'not ready'} · "
+        f"thermal {data.get('thermal_state')} · memory {data.get('memory_pressure')}\n"
+        f"max context: {data.get('maximum_context_tokens')} · "
+        f"waiting: {admission.get('waiting')} · gpu share: {data.get('gpu_share', {}).get('percent')}%\n"
+        f"backend: {settings.codex_backend} · workdir: {settings.codex_workdir}\n"
+        f"current session: {store.get_thread_id(chat.id) if chat else 'n/a'}"
+    )
+    await send_text(update, text)
+
+
+async def agents_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    settings: Settings = context.application.bot_data["settings"]
+    if not authorized(settings, update):
+        await send_text(update, "You are not authorized to use this bot.")
+        return
+    factory: FactoryStore = context.application.bot_data["factory_store"]
+    lines = ["Agents (local Splash backend):"]
+    for agent_id, name, role, target, backend in factory.list_agents():
+        lines.append(f"- {agent_id} ({name}) · {role} · context {target} · {backend}")
+    lines.append("\nRoles are advisory: set the role via /project and use /new for a fresh session per role.")
+    await send_text(update, "\n".join(lines))
+
+
+async def project_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    settings: Settings = context.application.bot_data["settings"]
+    chat = update.effective_chat
+    if not authorized(settings, update) or chat is None:
+        await send_text(update, "You are not authorized to use this bot.")
+        return
+    factory: FactoryStore = context.application.bot_data["factory_store"]
+    if not context.args:
+        current = factory.get_chat_project(chat.id) or "(default)"
+        lines = [f"Projects (current: {current}):"]
+        for name, path, workdir in factory.list_projects():
+            lines.append(f"- {name}: {workdir} (repo: {path})")
+        lines.append("\nUse /project <name> to select one; it applies to the next /new session.")
+        await send_text(update, "\n".join(lines))
+        return
+    name = context.args[0].strip()
+    project = factory.get_project(name)
+    if project is None:
+        await send_text(update, f"Unknown project {name!r}. Run /project to list registered projects.")
+        return
+    factory.set_chat_project(chat.id, name)
+    await send_text(update, f"Project set to {name} ({project[2]}). Send /new, then your prompt runs there.")
+
+
+async def queue_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    settings: Settings = context.application.bot_data["settings"]
+    if not authorized(settings, update):
+        await send_text(update, "You are not authorized to use this bot.")
+        return
+    factory: FactoryStore = context.application.bot_data["factory_store"]
+    rows = factory.list_recent_tasks(10)
+    if not rows:
+        await send_text(update, "No tasks recorded yet.")
+        return
+    lines = ["Recent tasks:"]
+    for task_id, prompt, status, created in rows:
+        lines.append(f"#{task_id} [{status}] {prompt}")
+    await send_text(update, "\n".join(lines))
+
+
+async def diff_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    settings: Settings = context.application.bot_data["settings"]
+    chat = update.effective_chat
+    if not authorized(settings, update) or chat is None:
+        await send_text(update, "You are not authorized to use this bot.")
+        return
+    factory: FactoryStore = context.application.bot_data["factory_store"]
+    workdir = settings.codex_workdir
+    project_name = factory.get_chat_project(chat.id)
+    project = factory.get_project(project_name) if project_name else None
+    if project and Path(project[2]).is_dir():
+        workdir = Path(project[2])
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "git", "-C", str(workdir), "diff", "--stat", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        out, err = await asyncio.wait_for(proc.communicate(), timeout=10)
+        status = await asyncio.create_subprocess_exec(
+            "git", "-C", str(workdir), "status", "--short", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        status_out, _ = await asyncio.wait_for(status.communicate(), timeout=10)
+    except Exception as exc:
+        await send_text(update, f"git diff failed in {workdir}: {exc}")
+        return
+    text = f"git diff --stat in {workdir}:\n{out.decode(errors='replace').strip() or '(no unstaged changes)'}\n\nstatus:\n{status_out.decode(errors='replace').strip() or '(clean)'}"
+    await send_text(update, text[:3500])
+
+
+async def logs_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    settings: Settings = context.application.bot_data["settings"]
+    if not authorized(settings, update):
+        await send_text(update, "You are not authorized to use this bot.")
+        return
+    log_path = settings.codex_session_db.parent / "logs" / "codex-telegram.err.log"
+    try:
+        lines = log_path.read_text(errors="replace").splitlines()[-20:]
+    except OSError as exc:
+        await send_text(update, f"Log unavailable: {exc}")
+        return
+    await send_text(update, "\n".join(lines)[-3500:] or "(log empty)")
+
+
+async def local_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    settings: Settings = context.application.bot_data["settings"]
+    if not authorized(settings, update):
+        await send_text(update, "You are not authorized to use this bot.")
+        return
+    await send_text(update, f"Local backend active: {settings.codex_binary} ({settings.codex_backend}), Splash at 127.0.0.1:8000.")
+
+
+async def cloud_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    settings: Settings = context.application.bot_data["settings"]
+    if not authorized(settings, update):
+        await send_text(update, "You are not authorized to use this bot.")
+        return
+    await send_text(update, "Cloud routing is not enabled in this build: the bridge is pinned to the local Splash backend (CODEX_HOME=~/.local/share/splash-search/codex). Cloud Codex uses ~/.codex and a separate binary; enable it only with a separate bot instance to avoid session conflicts.")
+
+
+async def submit_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    settings: Settings = context.application.bot_data["settings"]
+    chat = update.effective_chat
+    if not authorized(settings, update) or chat is None:
+        await send_text(update, "You are not authorized to use this bot.")
+        return
+    if len(context.args) < 2:
+        await send_text(update, "Usage: /submit <agent> <prompt>  (agents: impl, research, testing, review)")
+        return
+    scheduler = context.application.bot_data.get("scheduler")
+    if scheduler is None:
+        await send_text(update, "Scheduler is not running.")
+        return
+    agent, prompt = context.args[0].strip(), " ".join(context.args[1:])
+    factory: FactoryStore = context.application.bot_data["factory_store"]
+    project = factory.get_chat_project(chat.id) or "ai-factory"
+    job_id = scheduler.submit(agent, project, prompt)
+    await send_text(update, f"Queued job #{job_id} for {agent} ({project}). Use /jobs to track it.")
+
+
+async def jobs_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    settings: Settings = context.application.bot_data["settings"]
+    if not authorized(settings, update):
+        await send_text(update, "You are not authorized to use this bot.")
+        return
+    scheduler = context.application.bot_data.get("scheduler")
+    if scheduler is None:
+        await send_text(update, "Scheduler is not running.")
+        return
+    rows = scheduler.list_jobs(15)
+    if not rows:
+        await send_text(update, "No jobs yet. Use /submit <agent> <prompt>.")
+        return
+    lines = ["Jobs (newest first):"]
+    for job_id, agent, project, prompt, status, thread_id, attempts, created in rows:
+        lines.append(f"#{job_id} [{status}] {agent}/{project} attempts={attempts} thread={thread_id or '-'}: {prompt}")
+    await send_text(update, "\n".join(lines))
+
+
+async def cancel_job_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    settings: Settings = context.application.bot_data["settings"]
+    if not authorized(settings, update):
+        await send_text(update, "You are not authorized to use this bot.")
+        return
+    scheduler = context.application.bot_data.get("scheduler")
+    if scheduler is None or not context.args or not context.args[0].isdigit():
+        await send_text(update, "Usage: /cancel <job_id>")
+        return
+    ok = scheduler.cancel(int(context.args[0]))
+    await send_text(update, f"Cancel requested for job #{context.args[0]}." if ok else f"Job #{context.args[0]} is not queued/running.")
+
+async def searchstatus_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Deterministic provider-health report from the research cache DB. No LLM."""
+    settings: Settings = context.application.bot_data["settings"]
+    if not authorized(settings, update):
+        await send_text(update, "You are not authorized to use this bot.")
+        return
+    def _read():
+        import sqlite3 as _sq
+        db = Path.home() / ".cache/local-ai/research-cache.db"
+        if not db.exists():
+            return None
+        conn = _sq.connect(f"file:{db}?mode=ro", uri=True)
+        try:
+            providers = conn.execute("SELECT name, status, cooldown_until, failures, last_error FROM providers ORDER BY name").fetchall()
+            cache = conn.execute("SELECT COUNT(*) FROM hybrid_cache").fetchone()[0]
+        except Exception:
+            providers, cache = [], 0
+        conn.close()
+        return providers, cache
+    try:
+        result = await asyncio.to_thread(_read)
+    except Exception as exc:
+        await send_text(update, f"Search status unavailable: {exc}")
+        return
+    if not result:
+        await send_text(update, "Search status: no provider health data yet (no hybrid searches run).")
+        return
+    import time as _time
+    lines = ["AI Factory - Search status"]
+    for name, status, until, failures, err in result[0]:
+        left = max(0, int(until) - int(_time.time())) if until else 0
+        lines.append(f"- {name}: {status}" + (f" (cooldown {left}s)" if left else "") +
+                     (f" · failures {failures}" if failures else "") +
+                     (f" · {str(err)[:60]}" if err else ""))
+    lines.append(f"- hybrid cache: {result[1]} entries")
+    bench = Path.home() / "git-repos/elkhand/local-ai/benchmarks/last_results.json"
+    if bench.exists():
+        try:
+            import json as _j
+            d = _j.loads(bench.read_text())
+            lines.append(f"- last benchmark: precision@5 {d.get('precision_at_5', '?')} · failures {d.get('failures', '?')}/{d.get('queries', '?')}")
+        except Exception:
+            pass
+    await send_text(update, "\n".join(lines))
+
+
+async def checkpoint_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Write an incremental .agent checkpoint for the current workdir. No LLM."""
+    settings: Settings = context.application.bot_data["settings"]
+    store: SessionStore = context.application.bot_data["session_store"]
+    chat = update.effective_chat
+    if not authorized(settings, update):
+        await send_text(update, "You are not authorized to use this bot.")
+        return
+    import sys as _sys
+    _sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / "tools"))
+    try:
+        from checkpoint import write_checkpoint
+    except Exception as exc:
+        await send_text(update, f"Checkpoint unavailable: {exc}")
+        return
+    workdir = Path(settings.codex_workdir)
+    note = (context.args or [""])[0] if context.args else ""
+    path = write_checkpoint(workdir, objective=note or "manual checkpoint",
+                            session_id=store.get_thread_id(chat.id) if chat else None,
+                            status="checkpoint")
+    await send_text(update, f"Checkpoint written: {path}")
+
+
+async def performance_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Deterministic performance dashboard: live Splash + scheduler state,
+    plus historical benchmark numbers clearly labelled as such. No LLM."""
+    settings: Settings = context.application.bot_data["settings"]
+    if not authorized(settings, update):
+        await send_text(update, "You are not authorized to use this bot.")
+        return
+    def _fetch():
+        import json as _j, urllib.request as _u
+        try:
+            with _u.urlopen(settings.splash_status_url, timeout=5) as r:
+                return _j.load(r)
+        except Exception:
+            return None
+    data = await asyncio.to_thread(_fetch)
+    lines = ["AI Factory - Performance"]
+    if data:
+        adm = data.get("admission", {})
+        lines.append(f"LIVE: Splash {'ready' if data.get('ready') else 'not ready'} · thermal {data.get('thermal_state')} · "
+                     f"memory {data.get('memory_pressure')} · waiting {adm.get('waiting')} · max context {data.get('maximum_context_tokens')}")
+    else:
+        lines.append("LIVE: Splash status unavailable")
+    try:
+        scheduler = context.application.bot_data.get("scheduler")
+        if scheduler is not None:
+            jobs = scheduler.list_jobs(5)
+            lines.append(f"LIVE: recent jobs {len(jobs)} · heavy admission gate >{scheduler.HEAVY_UNCACHED_TOKENS} uncached tokens (max 1)")
+    except Exception:
+        pass
+    warm = Path.home() / "git-repos/elkhand/local-ai/benchmarks/warm_cache_results.json"
+    if warm.exists():
+        try:
+            import json as _j
+            d = _j.loads(warm.read_text())
+            for ctx, entry in d.items():
+                cell = entry["cells"][0]
+                lines.append(f"HISTORICAL warm {ctx}: TTFT {cell['ttft_s'][0]}s (cold prime {entry['prime']['ttft_s']}s)")
+        except Exception:
+            pass
+    lines.append("HISTORICAL cold TTFT: 8K 13.0s · 32K 64.3s · 128K 322.7s (benchmarks/concurrency_results.json)")
+    await send_text(update, "\n".join(lines))
+
+
+async def report_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Deterministic historical performance summary from analytics.db. No LLM."""
+    settings: Settings = context.application.bot_data["settings"]
+    if not authorized(settings, update):
+        await send_text(update, "You are not authorized to use this bot.")
+        return
+    window = (context.args or ["24h"])[0]
+    if window not in ("1h", "24h", "7d"):
+        await send_text(update, "Usage: /report [1h|24h|7d]")
+        return
+    import sys as _sys
+    _sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / "tools"))
+    try:
+        from analytics import summary as _summary
+        d = await asyncio.to_thread(_summary, window)
+    except Exception as exc:
+        await send_text(update, f"Analytics unavailable: {exc}")
+        return
+    await send_text(update,
+        f"Performance report ({window})\n"
+        f"samples: {d['samples']} · ready {d['ready_fraction']} · avg waiting {d['avg_waiting']} (max {d['max_waiting']})\n"
+        f"thermal: {d['thermal_breakdown']}\nevents: {d['events']}\n"
+        f"Note: {d['note']}")
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
